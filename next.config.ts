@@ -8,6 +8,8 @@ const nextConfig: NextConfig = {
     remotePatterns: [
       { protocol: "https", hostname: "*.convex.cloud" },
     ],
+    // Zdjęcia w storage mają stałe adresy (nowe zdjęcie = nowy adres), więc można je długo trzymać w cache.
+    minimumCacheTTL: 2678400,
   },
 };
 

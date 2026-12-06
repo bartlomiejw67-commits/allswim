@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { Baloo_2, Nunito } from "next/font/google";
 import { ConvexClientProvider } from "@/components/ConvexClientProvider";
 import SiteAnalytics from "@/components/SiteAnalytics";
 import "./globals.css";
@@ -33,7 +34,7 @@ export const metadata: Metadata = {
       "Szkółka pływacka ALL SWIM w Tczewie. Cierpliwa, bezpieczna nauka pływania dla dzieci w małych grupach.",
     url: "/",
     siteName: "ALL SWIM",
-    images: [{ url: "/logo.png", width: 512, height: 512, alt: "ALL SWIM – nauka pływania Tczew" }],
+    images: [{ url: "/logo.png", width: 480, height: 368, alt: "ALL SWIM – nauka pływania Tczew" }],
     locale: "pl_PL",
     type: "website",
   },
@@ -66,20 +67,20 @@ const jsonLd = {
   sport: "Swimming",
 };
 
+// Czcionki z naszego serwera (next/font) — bez czekania na Google Fonts przy wczytywaniu strony.
+const baloo = Baloo_2({ subsets: ["latin", "latin-ext"], weight: ["500", "600", "700", "800"], variable: "--nf-baloo", display: "swap" });
+const nunito = Nunito({ subsets: ["latin", "latin-ext"], weight: ["400", "600", "700", "800"], variable: "--nf-nunito", display: "swap" });
+
 export default function RootLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
   return (
-    <html lang="pl">
+    <html lang="pl" className={`${baloo.variable} ${nunito.variable}`}>
       <head>
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
-        <link
-          href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;600;700;800&family=Nunito:wght@400;600;700;800&display=swap"
-          rel="stylesheet"
-        />
+        {/* Wcześniejsze połączenie z bazą (dane strony przychodzą przez websocket Convex). */}
+        {process.env.NEXT_PUBLIC_CONVEX_URL && <link rel="preconnect" href={process.env.NEXT_PUBLIC_CONVEX_URL} />}
       </head>
       <body>
         <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />

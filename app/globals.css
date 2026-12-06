@@ -1,7 +1,7 @@
 /* ===== Fonty (osadzone z fonts.css — pełne polskie znaki) ===== */
 :root {
-  --font-fredoka: "Baloo 2", system-ui, sans-serif; /* nagłówki (Baloo 2 ma polskie znaki) */
-  --font-nunito: "Nunito", system-ui, sans-serif;
+  --font-fredoka: var(--nf-baloo), "Baloo 2", system-ui, sans-serif; /* nagłówki (Baloo 2 ma polskie znaki) */
+  --font-nunito: var(--nf-nunito), "Nunito", system-ui, sans-serif;
 }
 
 /* ===== Reset / baza ===== */
@@ -700,6 +700,9 @@ textarea.as-form2-input { resize: vertical; min-height: 96px; line-height: 1.5; 
 
 /* Promienie światła pod wodą (god rays) — kołysanie i pulsowanie */
 @keyframes as-ray { 0%,100% { opacity: 0.55; transform: rotate(var(--r, 16deg)) translateX(0); } 50% { opacity: 1; transform: rotate(var(--r, 16deg)) translateX(28px); } }
+
+/* Wszystkie promienie hero w jednej warstwie: kołysanie i pulsowanie */
+@keyframes as-rays { 0%,100% { opacity: 0.75; transform: skewX(-17deg) translateX(0); } 50% { opacity: 1; transform: skewX(-17deg) translateX(26px); } }
 
 /* Pływający wskaźnik „scroll" */
 @keyframes as-scrollcue { 0%,100% { transform: translateY(0); opacity: 0.9; } 50% { transform: translateY(8px); opacity: 0.4; } }
