@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { useAuthActions } from "@convex-dev/auth/react";
 import { useMutation } from "convex/react";
 import { api } from "@/convex/_generated/api";
+import { deviceInfo } from "@/components/security/client";
 
 export default function LoginPage() {
   const { signIn } = useAuthActions();
@@ -24,7 +25,7 @@ export default function LoginPage() {
     setLoading(true);
     try {
       const login = email.trim().toLowerCase();
-      await signIn("password", { email: login, password, flow });
+      await signIn("password", { email: login, password, flow, deviceId: deviceInfo().deviceId });
       // Poproś przeglądarkę o zapisanie hasła (Chrome/Edge/Android; Safari zapisuje po swojemu z formularza).
       try {
         const PC = (window as unknown as { PasswordCredential?: new (d: { id: string; password: string }) => Credential }).PasswordCredential;

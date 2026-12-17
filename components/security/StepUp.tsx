@@ -19,7 +19,7 @@ export function SecondStepForm({ allowEmail = true, onDone }: { allowEmail?: boo
       methods={status.staff.methods}
       maskedEmail={status.staff.maskedEmail}
       passkeyOptions={() => passkeyOptions({})}
-      sendEmail={allowEmail ? () => sendEmailCode({ purpose: "second" }) : undefined}
+      sendEmail={allowEmail ? () => sendEmailCode({ purpose: "second", deviceId: deviceInfo().deviceId }) : undefined}
       submit={async (factor) => {
         const r = await verify({ factor, ...deviceInfo() });
         if (r.ok) onDone?.();

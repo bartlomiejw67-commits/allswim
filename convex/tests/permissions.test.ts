@@ -144,6 +144,25 @@ describe("konta", () => {
   });
 });
 
+describe("finanse bocznymi drogami", () => {
+  test("inny admin nie zmieni numeru konta na stronie ani nie zobaczy, kto zalega", async () => {
+    const t = start();
+    const ola = await addStaff(t, "ola@test.example", "owner");
+    const other = await addStaff(t, "nowy@test.example");
+    await ola.as.mutation(api.settings.update, { paymentAccount: "PL00 TEST", heroLine1: "Cześć" });
+    await t.run((ctx) => ctx.db.insert("emailOutbox", { to: "rodzic@test.example", kind: "paymentReminder", subject: "x", html: "x", status: "failed", attempts: 1, childName: "Testowe Dziecko" }));
+    expect(await errorOf(other.as.mutation(api.settings.update, { paymentAccount: "PL99 OBCE" }))).toMatch(/Brak dostępu do finansów/);
+    await other.as.mutation(api.settings.update, { paymentAccount: "PL00 TEST", heroLine1: "Witaj" }); // formularz wysyła wszystkie pola
+    expect((await t.query(api.settings.get, {}))).toMatchObject({ paymentAccount: "PL00 TEST", heroLine1: "Witaj" });
+    expect(await other.as.query(api.outbox.list, {})).toEqual([]);
+    expect(await other.as.mutation(api.outbox.retryAllFailed, {})).toBe(0);
+    expect(await ola.as.query(api.outbox.list, {})).toHaveLength(1);
+    const log = await t.run((ctx) => ctx.db.query("auditLog").collect());
+    expect(log.filter((l) => l.action === "payment.settings").map((l) => [l.actor, l.details])).toEqual([["ola@test.example", "numer konta"]]);
+    expect(JSON.stringify(log)).not.toContain("PL00");
+  });
+});
+
 describe("dane dziecka", () => {
   const child = { name: "Testowe Dziecko", email: "rodzic@test.example", isContinuing: false, status: "approved" as const };
 

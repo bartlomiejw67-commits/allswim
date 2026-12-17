@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../_generated/api";
-import { addStaff, errorOf, start, T } from "./test.helpers";
+import { addStaff, errorOf, login, start, T } from "./test.helpers";
 
 const signIn = (t: T, email: string, password: string, flow: "signIn" | "signUp") =>
   t.action(api.auth.signIn, { provider: "password", params: { email, password, flow } });
@@ -36,8 +36,8 @@ describe("hasło", () => {
 
 describe("reset hasła", () => {
   async function open(t: T, email: string) {
-    const { trialCode } = await t.action(api.securityNode.resetRequest, { email });
-    const r = await t.action(api.securityNode.resetOpen, { email, code: trialCode! });
+    const { trialCode, request } = await t.action(api.securityNode.resetRequest, { email });
+    const r = await t.action(api.securityNode.resetOpen, { email, request, code: trialCode! });
     if (!r.ok) throw new Error(r.error);
     return r;
   }
@@ -72,12 +72,12 @@ describe("reset hasła", () => {
 
   test("odpowiedź nie zdradza, czy konto istnieje; kod zgaduje się najwyżej 5 razy", async () => {
     const t = start();
-    expect(await t.action(api.securityNode.resetRequest, { email: "nikt@test.example" })).toEqual({ trialCode: null });
+    expect(await t.action(api.securityNode.resetRequest, { email: "nikt@test.example" })).toMatchObject({ trialCode: null, request: expect.any(String) });
     await signIn(t, "rodzic@test.example", GOOD, "signUp");
-    const { trialCode } = await t.action(api.securityNode.resetRequest, { email: "rodzic@test.example" });
+    const { trialCode, request } = await t.action(api.securityNode.resetRequest, { email: "rodzic@test.example" });
     const bad = trialCode === "111111" ? "222222" : "111111";
-    for (let i = 0; i < 5; i++) expect(await t.action(api.securityNode.resetOpen, { email: "rodzic@test.example", code: bad })).toMatchObject({ ok: false });
-    expect(await t.action(api.securityNode.resetOpen, { email: "rodzic@test.example", code: trialCode! })).toMatchObject({ ok: false });
+    for (let i = 0; i < 5; i++) expect(await t.action(api.securityNode.resetOpen, { email: "rodzic@test.example", request, code: bad })).toMatchObject({ ok: false });
+    expect(await t.action(api.securityNode.resetOpen, { email: "rodzic@test.example", request, code: trialCode! })).toMatchObject({ ok: false });
   });
 
   test("utrata telefonu i kodów: zgoda z CLI pozwala wrócić, ale finanse czekają na nową konfigurację", async () => {
@@ -99,4 +99,111 @@ test("środowisko próbne nie włączy się, gdy jest klucz do wysyłki maili", 
   process.env.RESEND_API_KEY = "x";
   expect(isTrial()).toBe(false);
   delete process.env.RESEND_API_KEY;
+});
+
+describe("obca osoba nie zablokuje Oli", () => {
+  const email = "ola@test.example";
+  const signInFrom = (t: T, password: string, deviceId?: string) =>
+    t.action(api.auth.signIn, { provider: "password", params: { email, password, flow: "signIn", ...(deviceId ? { deviceId } : {}) } });
+
+  // Konto z prawdziwym hasłem, skonfigurowane na urządzeniu "komputer-oli".
+  async function ola(t: T) {
+    await signIn(t, email, GOOD, "signUp");
+    const id = await t.run(async (ctx) => {
+      const u = (await ctx.db.query("users").withIndex("email", (q) => q.eq("email", email)).unique())!;
+      await ctx.db.patch("users", u._id, { role: "admin" });
+      await ctx.db.insert("staffMembers", { userId: u._id, role: "owner" });
+      return u._id;
+    });
+    const { as } = await login(t, id);
+    const sent = await as.action(api.securityNode.sendEmailCode, { purpose: "second", deviceId: "komputer-oli" });
+    await as.action(api.securityNode.verify, { factor: { method: "email", code: sent.ok ? sent.trialCode! : "" }, deviceId: "komputer-oli", device: "Komputer" });
+    const backup = await as.action(api.securityNode.backupGenerate, {});
+    await as.mutation(api.security.confirmBackupCodes, {});
+    return { id, as, backup };
+  }
+  async function attack(t: T) {
+    for (let i = 0; i < 4; i++) {
+      const r = await t.action(api.securityNode.resetRequest, { email });
+      for (let k = 0; k < 5; k++) await t.action(api.securityNode.resetOpen, { email, request: r.request, code: "000000x" });
+    }
+    for (let i = 0; i < 12; i++) await errorOf(signInFrom(t, `zle-haslo-${i}`));
+  }
+
+  test("znane urządzenie loguje się i resetuje hasło mimo wyczerpanych limitów", async () => {
+    const t = start();
+    const o = await ola(t);
+    await attack(t);
+    expect(await errorOf(signInFrom(t, GOOD, "obce-urzadzenie"))).not.toBe("");
+    expect((await signInFrom(t, GOOD, "komputer-oli")).tokens).toBeTruthy();
+    const r = await t.action(api.securityNode.resetRequest, { email, deviceId: "komputer-oli" });
+    expect(await t.action(api.securityNode.resetOpen, { email, request: r.request, code: r.trialCode! })).toMatchObject({ ok: true });
+    expect(o.backup).toHaveLength(10);
+  });
+
+  test("cudza prośba o reset nie unieważnia kodu Oli", async () => {
+    const t = start();
+    await ola(t);
+    const mine = await t.action(api.securityNode.resetRequest, { email });
+    const foreign = await t.action(api.securityNode.resetRequest, { email });
+    for (let k = 0; k < 6; k++) await t.action(api.securityNode.resetOpen, { email, request: foreign.request, code: "000000x" });
+    expect(await t.action(api.securityNode.resetOpen, { email, request: foreign.request, code: mine.trialCode! })).toMatchObject({ ok: false });
+    expect(await t.action(api.securityNode.resetOpen, { email, request: mine.request, code: mine.trialCode! })).toMatchObject({ ok: true });
+  });
+
+  test("znane urządzenie też ma limit haseł", async () => {
+    const t = start();
+    await ola(t);
+    for (let i = 0; i < 25; i++) await errorOf(signInFrom(t, `zle-haslo-${i}`, "komputer-oli"));
+    expect(await errorOf(signInFrom(t, GOOD, "komputer-oli"))).not.toBe("");
+  });
+
+  test("staff:recover zdejmuje wszystkie blokady", async () => {
+    const t = start();
+    await ola(t);
+    await attack(t);
+    await t.mutation(internal.staff.recover, { email, reason: "test" });
+    expect((await signInFrom(t, GOOD)).tokens).toBeTruthy();
+    const r = await open(t, email);
+    expect(await t.action(api.securityNode.resetFinish, { ticket: r.ticket, password: "nowe-dlugie-haslo" })).toEqual({ ok: true });
+  });
+
+  test("osoba z wykradzionym hasłem nie blokuje kodu zapasowego ani resetu i nie wyloguje Oli", async () => {
+    const t = start();
+    const o = await ola(t);
+    const thief = (await login(t, o.id)).as;
+    for (let i = 0; i < 12; i++) await thief.action(api.securityNode.verify, { factor: { method: "email", code: "000000x" }, deviceId: "zlodziej", device: "x" });
+    expect(await errorOf(thief.mutation(api.security.signOutEverywhere, {}))).toMatch(/drugim krokiem/);
+    expect((await o.as.query(api.security.status, {}))!.staff!.verified).toBe(true);
+    const mine = (await login(t, o.id)).as;
+    expect(await mine.action(api.securityNode.verify, { factor: { method: "backup", code: o.backup[0] }, deviceId: "nowy-telefon", device: "x" })).toEqual({ ok: true });
+    const r = await open(t, email);
+    expect(await t.action(api.securityNode.resetFinish, { ticket: r.ticket, password: "nowe-dlugie-haslo", factor: { method: "backup", code: o.backup[1] } })).toEqual({ ok: true });
+    expect(await thief.query(api.security.status, {})).toBeNull();
+  });
+
+  async function open(t: T, mail: string) {
+    const q = await t.action(api.securityNode.resetRequest, { email: mail });
+    const r = await t.action(api.securityNode.resetOpen, { email: mail, request: q.request, code: q.trialCode! });
+    if (!r.ok) throw new Error(r.error);
+    return r;
+  }
+});
+
+test("sesja na stare hasło z chwili resetu nie przetrwa", async () => {
+  const t = start();
+  await signIn(t, "rodzic@test.example", GOOD, "signUp");
+  const q = await t.action(api.securityNode.resetRequest, { email: "rodzic@test.example" });
+  const r = await t.action(api.securityNode.resetOpen, { email: "rodzic@test.example", request: q.request, code: q.trialCode! });
+  if (!r.ok) throw new Error();
+  await Promise.all([
+    t.action(api.securityNode.resetFinish, { ticket: r.ticket, password: "nowe-haslo-123" }),
+    ...Array.from({ length: 4 }, () => errorOf(signIn(t, "rodzic@test.example", GOOD, "signIn"))),
+  ]);
+  await errorOf(signIn(t, "rodzic@test.example", GOOD, "signIn"));
+  expect(await t.run((ctx) => ctx.db.query("authSessions").collect())).toEqual([]);
+});
+
+test("rejestracja odrzuca niepoprawny adres", async () => {
+  expect(await errorOf(signIn(start(), "to-nie-jest-adres", GOOD, "signUp"))).not.toBe("");
 });

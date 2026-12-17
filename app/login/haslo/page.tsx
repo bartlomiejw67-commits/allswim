@@ -6,7 +6,7 @@ import { useAction } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { A, btnPrimary, input, label } from "@/components/admin/ui";
 import { FactorPicker, codeInput, errorBox, trialBox } from "@/components/security/FactorPicker";
-import { errText, Factor, Result } from "@/components/security/client";
+import { deviceInfo, errText, Factor, Result } from "@/components/security/client";
 
 type Ticket = { ticket: string; needsSecond: boolean; methods: { passkey: number; totp: boolean; backup: number } };
 const wide: React.CSSProperties = { ...btnPrimary, width: "100%", fontSize: 16, padding: "13px 18px" };
@@ -21,6 +21,7 @@ export default function ResetHasla() {
 
   const [step, setStep] = useState<"email" | "code" | "password" | "second" | "done">("email");
   const [email, setEmail] = useState("");
+  const [requestId, setRequestId] = useState("");
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
   const [trial, setTrial] = useState<string | null>(null);
@@ -42,7 +43,7 @@ export default function ResetHasla() {
     }
   };
   async function save(factor?: Factor): Promise<Result> {
-    const r = await finish({ ticket: ticket!.ticket, password, factor });
+    const r = await finish({ ticket: ticket!.ticket, password, factor, deviceId: deviceInfo().deviceId });
     if (r.ok) setStep("done");
     return r;
   }
@@ -53,7 +54,7 @@ export default function ResetHasla() {
         <h1 className="font-fredoka" style={{ textAlign: "center", margin: "0 0 18px", fontSize: 25, fontWeight: 700, color: A.navy }}>{step === "done" ? "Hasło zmienione" : "Nowe hasło"}</h1>
 
         {step === "email" && (
-          <form onSubmit={on(async () => { const r = await request({ email }); setTrial(r.trialCode); setStep("code"); })} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <form onSubmit={on(async () => { const r = await request({ email, deviceId: deviceInfo().deviceId }); setRequestId(r.request); setTrial(r.trialCode); setStep("code"); })} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div>
               <label htmlFor="reset-email" style={label}>E-mail konta</label>
               <input id="reset-email" type="email" required autoComplete="username" autoCapitalize="none" value={email} onChange={(e) => setEmail(e.target.value)} style={field} />
@@ -63,7 +64,7 @@ export default function ResetHasla() {
         )}
 
         {step === "code" && (
-          <form onSubmit={on(async () => { const r = await open({ email, code }); if (!r.ok) { setError(r.error); return; } setTicket(r); setStep("password"); })} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <form onSubmit={on(async () => { const r = await open({ email, request: requestId, code }); if (!r.ok) { setError(r.error); return; } setTicket(r); setStep("password"); })} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <p style={{ margin: 0, fontSize: 14.5, color: A.grey, lineHeight: 1.55 }}>Jeśli konto {email} istnieje, kod jest już w drodze. Sprawdź też spam.</p>
             {trial && <div style={trialBox}>Tryb próbny — mail nie został wysłany. Kod: <strong>{trial}</strong></div>}
             <div>

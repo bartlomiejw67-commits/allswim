@@ -216,7 +216,8 @@ export default defineSchema({
     usedAt: v.optional(v.number()),
   }).index("by_userId", ["userId"]),
 
-  // Kody z maila (tylko skrót). ref = id sesji, a przy resecie hasła "reset".
+  // Kody z maila (tylko skrót). ref = id sesji albo losowy numer prośby o reset —
+  // dzięki temu cudza prośba nie unieważnia kodu, a cudze błędne próby się nie sumują.
   emailCodes: defineTable({
     userId: v.id("users"),
     purpose: v.union(v.literal("second"), v.literal("verify"), v.literal("reset")),
@@ -224,7 +225,7 @@ export default defineSchema({
     hash: v.string(),
     attempts: v.number(),
     expiresAt: v.number(),
-  }).index("by_userId_and_purpose", ["userId", "purpose"]),
+  }).index("by_userId_and_purpose_and_ref", ["userId", "purpose", "ref"]),
 
   resetTickets: defineTable({
     userId: v.id("users"),

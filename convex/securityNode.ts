@@ -40,7 +40,8 @@ function key(purpose: string): Buffer {
   return createHmac("sha256", secret).update(purpose).digest();
 }
 const hmac = (purpose: string, value: string) => createHmac("sha256", key(purpose)).update(value).digest("hex");
-const tokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
+const sha256 = (value: string) => createHash("sha256").update(value).digest("hex"); // tylko dla wartości losowych
+const deviceKey = (deviceId?: string) => (deviceId ? sha256(deviceId.slice(0, 100)) : undefined); // tak samo liczy auth.ts
 
 function encrypt(plain: Buffer): string {
   const iv = randomBytes(12);
@@ -119,6 +120,7 @@ const factorV = v.union(
   v.object({ method: v.union(v.literal("totp"), v.literal("email"), v.literal("backup")), code: v.string() }),
 );
 
+const isShortCode = (f: Infer<typeof factorV>) => f.method === "totp" || f.method === "email";
 const normalizeBackup = (code: string) => code.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
 // Sprawdza podpis/kod. Jednorazowe zużycie następuje później, w mutacji.
@@ -186,11 +188,12 @@ export const verify = action({
   handler: async (ctx, { factor, deviceId, device }): Promise<Result> => {
     const who = await me(ctx);
     if (!who.isAdmin) return fail("Brak uprawnień.");
-    if (!(await ctx.runMutation(internal.security.reserveSecondStep, { userId: who.userId }))) return fail(LIMIT);
+    const deviceHash = deviceKey(deviceId) ?? "";
+    if (isShortCode(factor) && !(await ctx.runMutation(internal.security.reserveSecondStep, { userId: who.userId, deviceHash }))) return fail(LIMIT);
     const proof = await checkFactor(ctx, who, factor, "login", who.sessionId);
     const ok =
       proof !== null &&
-      (await ctx.runMutation(internal.security.completeSecondStep, { proof, deviceHash: hmac("device", deviceId.slice(0, 100)), device: device.slice(0, 60) }));
+      (await ctx.runMutation(internal.security.completeSecondStep, { proof, deviceHash, device: device.slice(0, 60) }));
     return ok ? { ok: true } : fail(factor.method === "passkey" ? "Nie udało się potwierdzić. Spróbuj jeszcze raz." : BAD);
   },
 });
@@ -213,10 +216,10 @@ async function sendCode(purpose: "second" | "verify" | "reset", to: string, code
 const newCode = () => String(randomInt(0, 1_000_000)).padStart(6, "0");
 
 export const sendEmailCode = action({
-  args: { purpose: v.union(v.literal("second"), v.literal("verify")) },
-  handler: async (ctx, { purpose }): Promise<Sent> => {
+  args: { purpose: v.union(v.literal("second"), v.literal("verify")), deviceId: v.optional(v.string()) },
+  handler: async (ctx, { purpose, deviceId }): Promise<Sent> => {
     const code = newCode();
-    const to = await ctx.runMutation(internal.security.issueEmailCode, { purpose, hash: hmac("email-code", code) });
+    const to = await ctx.runMutation(internal.security.issueEmailCode, { purpose, hash: hmac("email-code", code), deviceHash: deviceKey(deviceId) });
     if (!to) return fail("Wysłano już kilka kodów. Spróbuj ponownie za godzinę albo użyj innego sposobu.");
     return await sendCode(purpose, to, code);
   },
@@ -303,7 +306,7 @@ export const totpConfirm = action({
     const who = await me(ctx);
     const stored = await ctx.runQuery(internal.security.pendingTotp, {});
     if (!stored) return fail("Zacznij dodawanie aplikacji od początku.");
-    if (!(await ctx.runMutation(internal.security.reserveSecondStep, { userId: who.userId }))) return fail(LIMIT);
+    if (!(await ctx.runMutation(internal.security.reserveSecondStep, { userId: who.userId, setup: true }))) return fail(LIMIT);
     const step = matchTotp(decrypt(stored), code.replace(/\s/g, ""));
     if (step === null) return fail("Kod się nie zgadza. Sprawdź, czy telefon ma automatycznie ustawioną godzinę.");
     await ctx.runMutation(internal.security.confirmTotp, { step });
@@ -324,14 +327,20 @@ export const backupGenerate = action({
 // --- Reset hasła (bez zalogowania) ---
 
 export const resetRequest = action({
-  args: { email: v.string() },
-  handler: async (ctx, { email }): Promise<{ trialCode: string | null }> => {
+  args: { email: v.string(), deviceId: v.optional(v.string()) },
+  handler: async (ctx, { email, deviceId }): Promise<{ request: string; trialCode: string | null }> => {
     const code = newCode();
-    const to = await ctx.runMutation(internal.security.issueResetCode, { email: email.trim().toLowerCase(), hash: hmac("email-code", code) });
+    const request = randomBytes(16).toString("base64url"); // kod działa tylko z tą prośbą
+    const to = await ctx.runMutation(internal.security.issueResetCode, {
+      email: email.trim().toLowerCase(),
+      hash: hmac("email-code", code),
+      ref: request,
+      deviceHash: deviceKey(deviceId),
+    });
     // Odpowiedź jest zawsze taka sama — nie zdradza, czy konto istnieje.
-    if (!to) return { trialCode: null };
+    if (!to) return { request, trialCode: null };
     const r = await sendCode("reset", to, code);
-    return { trialCode: r.ok ? r.trialCode : null };
+    return { request, trialCode: r.ok ? r.trialCode : null };
   },
 });
 
@@ -340,13 +349,14 @@ type Opened =
   | { ok: false; error: string };
 
 export const resetOpen = action({
-  args: { email: v.string(), code: v.string() },
-  handler: async (ctx, { email, code }): Promise<Opened> => {
+  args: { email: v.string(), request: v.string(), code: v.string() },
+  handler: async (ctx, { email, request, code }): Promise<Opened> => {
     const ticket = randomBytes(32).toString("base64url");
     const r = await ctx.runMutation(internal.security.openResetTicket, {
       email: email.trim().toLowerCase(),
+      ref: request,
       codeHash: hmac("email-code", code.replace(/\s/g, "")),
-      tokenHash: tokenHash(ticket),
+      tokenHash: sha256(ticket),
     });
     return r ? { ok: true, ticket, ...r } : fail(BAD);
   },
@@ -355,7 +365,7 @@ export const resetOpen = action({
 export const resetPasskeyOptions = action({
   args: { ticket: v.string() },
   handler: async (ctx, { ticket }): Promise<PublicKeyCredentialRequestOptionsJSON> => {
-    const ref = tokenHash(ticket);
+    const ref = sha256(ticket);
     const who = await ctx.runQuery(internal.security.resetContext, { tokenHash: ref });
     if (!who || who.passkeys.length === 0) throw new ConvexError("Minął czas. Zacznij od początku.");
     return await loginOptions(ctx, "reset", ref, who.passkeys);
@@ -363,9 +373,9 @@ export const resetPasskeyOptions = action({
 });
 
 export const resetFinish = action({
-  args: { ticket: v.string(), password: v.string(), factor: v.optional(factorV) },
-  handler: async (ctx, { ticket, password, factor }): Promise<Result> => {
-    const ref = tokenHash(ticket);
+  args: { ticket: v.string(), password: v.string(), factor: v.optional(factorV), deviceId: v.optional(v.string()) },
+  handler: async (ctx, { ticket, password, factor, deviceId }): Promise<Result> => {
+    const ref = sha256(ticket);
     const who = await ctx.runQuery(internal.security.resetContext, { tokenHash: ref });
     if (!who) return fail("Minął czas. Zacznij od początku.");
     const min = who.isAdmin ? 12 : 8;
@@ -373,12 +383,13 @@ export const resetFinish = action({
     let proof: Proof | undefined;
     if (who.needsSecond) {
       if (!factor) return fail("Potwierdź drugim krokiem.");
-      if (!(await ctx.runMutation(internal.security.reserveSecondStep, { userId: who.userId }))) return fail(LIMIT);
+      if (isShortCode(factor) && !(await ctx.runMutation(internal.security.reserveSecondStep, { userId: who.userId, deviceHash: deviceKey(deviceId) }))) return fail(LIMIT);
       proof = (await checkFactor(ctx, who, factor, "reset", ref)) ?? undefined;
       if (!proof) return fail(factor.method === "passkey" ? "Nie udało się potwierdzić. Spróbuj jeszcze raz." : BAD);
     }
     if (!(await ctx.runMutation(internal.security.completeReset, { tokenHash: ref, proof }))) return fail(BAD);
     await modifyAccountCredentials(ctx, { provider: "password", account: { id: who.email, secret: password } });
+    await ctx.runMutation(internal.security.finishReset, { userId: who.userId, method: proof?.method ?? (who.isAdmin ? "zgoda z CLI" : "mail") });
     return { ok: true };
   },
 });

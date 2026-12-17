@@ -11,7 +11,7 @@ import {
   getVerifiedSession,
   isSecondStepRequired,
   isSecuritySetUp,
-  requirePayments,
+  requirePaymentsFresh,
   requireUser,
 } from "./lib";
 import { logAudit } from "./audit";
@@ -50,9 +50,35 @@ async function clearAttempts(ctx: MutationCtx, key: string) {
   if (row) await ctx.db.delete("securityLimits", row._id);
 }
 
+// Pula prób. Urządzenie, z którego ta osoba przeszła już drugi krok, ma własną, więc obcy,
+// który wyczerpie wspólną pulę ("other"), nie zablokuje właścicielce jej telefonu i komputera.
+async function pool(ctx: QueryCtx, userId: Id<"users">, deviceHash?: string): Promise<string> {
+  if (!deviceHash) return "other";
+  const known = await ctx.db.query("knownDevices").withIndex("by_userId_and_deviceHash", (q) => q.eq("userId", userId).eq("deviceHash", deviceHash)).first();
+  return known?._id ?? "other";
+}
+
+async function clearPasswordLimit(ctx: MutationCtx, userId: Id<"users">) {
+  for await (const a of ctx.db.query("authAccounts").withIndex("userIdAndProvider", (q) => q.eq("userId", userId).eq("provider", "password"))) {
+    for await (const l of ctx.db.query("authRateLimits").withIndex("identifier", (q) => q.eq("identifier", a._id))) await ctx.db.delete("authRateLimits", l._id);
+  }
+}
+
+// Zdejmuje wszystkie blokady konta (udany reset hasła, staff:recover).
+export async function clearAllLimits(ctx: MutationCtx, userId: Id<"users">) {
+  for (const kind of ["second", "login", "code:second", "code:reset", "code:verify"]) {
+    const prefix = `${kind}:${userId}:`;
+    for await (const r of ctx.db.query("securityLimits").withIndex("by_key", (q) => q.gte("key", prefix).lt("key", prefix + "\uffff"))) await ctx.db.delete("securityLimits", r._id);
+  }
+  await clearPasswordLimit(ctx, userId);
+}
+
+async function deleteStaffSession(ctx: MutationCtx, sessionId: Id<"authSessions">) {
+  for await (const r of ctx.db.query("staffSessions").withIndex("by_sessionId", (q) => q.eq("sessionId", sessionId))) await ctx.db.delete("staffSessions", r._id);
+}
+
 async function deleteAuthSession(ctx: MutationCtx, sessionId: Id<"authSessions">) {
-  const staff = await ctx.db.query("staffSessions").withIndex("by_sessionId", (q) => q.eq("sessionId", sessionId)).unique();
-  if (staff) await ctx.db.delete("staffSessions", staff._id);
+  await deleteStaffSession(ctx, sessionId);
   for await (const t of ctx.db.query("authRefreshTokens").withIndex("sessionId", (q) => q.eq("sessionId", sessionId))) {
     await ctx.db.delete("authRefreshTokens", t._id);
   }
@@ -73,7 +99,7 @@ export async function deleteAllFactors(ctx: MutationCtx, userId: Id<"users">) {
   for await (const r of ctx.db.query("passkeys").withIndex("by_userId", (q) => q.eq("userId", userId))) await ctx.db.delete("passkeys", r._id);
   for await (const r of ctx.db.query("totpFactors").withIndex("by_userId", (q) => q.eq("userId", userId))) await ctx.db.delete("totpFactors", r._id);
   for await (const r of ctx.db.query("backupCodes").withIndex("by_userId", (q) => q.eq("userId", userId))) await ctx.db.delete("backupCodes", r._id);
-  for await (const r of ctx.db.query("emailCodes").withIndex("by_userId_and_purpose", (q) => q.eq("userId", userId))) await ctx.db.delete("emailCodes", r._id);
+  for await (const r of ctx.db.query("emailCodes").withIndex("by_userId_and_purpose_and_ref", (q) => q.eq("userId", userId))) await ctx.db.delete("emailCodes", r._id);
   for await (const r of ctx.db.query("resetTickets").withIndex("by_userId", (q) => q.eq("userId", userId))) await ctx.db.delete("resetTickets", r._id);
   for await (const r of ctx.db.query("resetGrants").withIndex("by_userId", (q) => q.eq("userId", userId))) await ctx.db.delete("resetGrants", r._id);
   for await (const r of ctx.db.query("knownDevices").withIndex("by_userId_and_deviceHash", (q) => q.eq("userId", userId))) await ctx.db.delete("knownDevices", r._id);
@@ -162,6 +188,10 @@ export const signOutEverywhere = mutation({
   args: {},
   handler: async (ctx) => {
     const user = await requireUser(ctx);
+    // Samo (np. wykradzione) hasło nie wystarcza, żeby wyrzucić kogoś z panelu.
+    if (user.role === "admin" && (await isSecondStepRequired(ctx, user._id)) && !(await getVerifiedSession(ctx))) {
+      throw new ConvexError("Potwierdź logowanie drugim krokiem.");
+    }
     const n = await deleteAllSessions(ctx, user._id);
     if (user.role === "admin") await logAudit(ctx, { user, action: "session.signOutEverywhere", details: `sesji: ${n}` });
     return n;
@@ -212,8 +242,7 @@ export const removeTotp = mutation({
 export const authorizeExport = mutation({
   args: { what: v.string() },
   handler: async (ctx, { what }) => {
-    const user = await requirePayments(ctx);
-    if (await isSecondStepRequired(ctx, user._id)) assertFresh(await getVerifiedSession(ctx));
+    const user = await requirePaymentsFresh(ctx);
     const target = what.slice(0, 80);
     await logAudit(ctx, { user, action: "finance.export", target });
     if (user.email) await ctx.scheduler.runAfter(0, internal.securityMails.sendNotice, { to: user.email, kind: "export", what: target });
@@ -228,10 +257,19 @@ export const recordFailedPassword = internalMutation({
   handler: async (ctx, { email }) => {
     const user = await userByEmail(ctx, email);
     if (user?.role !== "admin") return;
-    // Ograniczenie liczby wpisów, żeby atak nie zalał rejestru.
-    if (await takeAttempt(ctx, `failedPasswordLog:${user._id}`, 20, 60 * MIN)) {
-      await logAudit(ctx, { user, action: "login.password", result: "denied" });
-    }
+    await logDenied(ctx, user._id, "login.password");
+  },
+});
+
+// Logowanie ze znanego urządzenia personelu: zdejmuje limit haseł nabity z innych urządzeń.
+// Znane urządzenie ma własny limit, więc zgadywanie nadal jest niemożliwe.
+export const beforeKnownDeviceLogin = internalMutation({
+  args: { email: v.string(), deviceHash: v.string() },
+  handler: async (ctx, { email, deviceHash }) => {
+    const user = await userByEmail(ctx, email);
+    if (user?.role !== "admin") return;
+    const p = await pool(ctx, user._id, deviceHash);
+    if (p !== "other" && (await takeAttempt(ctx, `login:${user._id}:${p}`, 10, 60 * MIN))) await clearPasswordLimit(ctx, user._id);
   },
 });
 
@@ -276,16 +314,24 @@ export const takeChallenge = internalMutation({
 });
 
 // Rezerwuje próbę PRZED sprawdzeniem kodu — równoległe zgadywanie też się liczy.
+// Tylko dla krótkich kodów (aplikacja, mail). Podpisu i kodu zapasowego nie da się zgadnąć,
+// a wspólny limit pozwalałby osobie z wykradzionym hasłem zablokować właścicielce także te sposoby.
 export const reserveSecondStep = internalMutation({
-  args: { userId: v.id("users") },
-  handler: async (ctx, { userId }): Promise<boolean> => {
-    const ok = await takeAttempt(ctx, `second:${userId}`, 8, 15 * MIN);
-    if (!ok && (await takeAttempt(ctx, `secondLog:${userId}`, 1, 15 * MIN))) {
-      await logAudit(ctx, { user: await ctx.db.get("users", userId), action: "login.second", result: "denied", details: "limit prób" });
-    }
+  args: { userId: v.id("users"), deviceHash: v.optional(v.string()), setup: v.optional(v.boolean()) },
+  handler: async (ctx, { userId, deviceHash, setup }): Promise<boolean> => {
+    const p = setup ? "setup" : await pool(ctx, userId, deviceHash);
+    const ok = await takeAttempt(ctx, `second:${userId}:${p}`, 8, 15 * MIN);
+    if (!ok) await logDenied(ctx, userId, "login.second", "limit prób");
     return ok;
   },
 });
+
+// Odmowy w rejestrze, najwyżej 20 na godzinę — żeby atak go nie zalał.
+async function logDenied(ctx: MutationCtx, userId: Id<"users">, action: string, details?: string) {
+  if (await takeAttempt(ctx, `deniedLog:${userId}`, 20, 60 * MIN)) {
+    await logAudit(ctx, { user: await ctx.db.get("users", userId), action, result: "denied", details });
+  }
+}
 
 // Dowód drugiego kroku. Podpis passkey i kod z aplikacji sprawdziła akcja Node; tu następuje jednorazowe zużycie.
 export const proofV = v.union(
@@ -298,8 +344,8 @@ export type Proof = Infer<typeof proofV>;
 type Purpose = Doc<"emailCodes">["purpose"];
 
 async function consumeEmailCode(ctx: MutationCtx, userId: Id<"users">, purpose: Purpose, ref: string, hash: string): Promise<boolean> {
-  const row = await ctx.db.query("emailCodes").withIndex("by_userId_and_purpose", (q) => q.eq("userId", userId).eq("purpose", purpose)).unique();
-  if (!row || row.ref !== ref) return false;
+  const row = await ctx.db.query("emailCodes").withIndex("by_userId_and_purpose_and_ref", (q) => q.eq("userId", userId).eq("purpose", purpose).eq("ref", ref)).unique();
+  if (!row) return false;
   if (row.expiresAt <= Date.now() || row.attempts >= CODE_ATTEMPTS) {
     await ctx.db.delete("emailCodes", row._id);
     return false;
@@ -342,10 +388,10 @@ export const completeSecondStep = internalMutation({
     const user = session ? await ctx.db.get("users", session.userId) : null;
     if (!session || user?.role !== "admin") return false;
     if (!(await consumeProof(ctx, user._id, session._id, proof))) {
-      await logAudit(ctx, { user, action: "login.second", result: "denied", details: proof.method });
+      await logDenied(ctx, user._id, "login.second", proof.method);
       return false;
     }
-    await clearAttempts(ctx, `second:${user._id}`);
+    await clearAttempts(ctx, `second:${user._id}:${await pool(ctx, user._id, deviceHash)}`);
     const now = Date.now();
     const freshUntil = now + FRESH_MS;
     const fields = { method: proof.method, strong: proof.method !== "email", fresh: true, freshUntil };
@@ -355,6 +401,7 @@ export const completeSecondStep = internalMutation({
       id = existing._id;
       await ctx.db.patch("staffSessions", id, fields); // 12 h liczy się od zalogowania, potwierdzenie go nie przedłuża
     } else {
+      await deleteStaffSession(ctx, session._id); // wygasły wpis, którego nie zdążyła usunąć zaplanowana funkcja
       const expiresAt = now + SESSION_MS;
       id = await ctx.db.insert("staffSessions", { sessionId: session._id, userId: user._id, ...fields, expiresAt, device });
       await ctx.scheduler.runAt(expiresAt, internal.security.expireSession, { id });
@@ -393,31 +440,36 @@ export const endFresh = internalMutation({
 // --- Kody z maila ---
 
 async function putEmailCode(ctx: MutationCtx, userId: Id<"users">, purpose: Purpose, ref: string, hash: string) {
-  for await (const r of ctx.db.query("emailCodes").withIndex("by_userId_and_purpose", (q) => q.eq("userId", userId).eq("purpose", purpose))) {
-    await ctx.db.delete("emailCodes", r._id);
+  for await (const r of ctx.db.query("emailCodes").withIndex("by_userId_and_purpose_and_ref", (q) => q.eq("userId", userId).eq("purpose", purpose))) {
+    if (r.ref === ref || r.expiresAt <= Date.now()) await ctx.db.delete("emailCodes", r._id);
   }
   await ctx.db.insert("emailCodes", { userId, purpose, ref, hash, attempts: 0, expiresAt: Date.now() + CODE_MS });
 }
 
 // Zapisuje skrót nowego kodu (unieważnia poprzedni). null = limit albo brak uprawnień.
 export const issueEmailCode = internalMutation({
-  args: { purpose: v.union(v.literal("second"), v.literal("verify")), hash: v.string() },
-  handler: async (ctx, { purpose, hash }): Promise<string | null> => {
+  args: { purpose: v.union(v.literal("second"), v.literal("verify")), hash: v.string(), deviceHash: v.optional(v.string()) },
+  handler: async (ctx, { purpose, hash, deviceHash }): Promise<string | null> => {
     const session = await getActiveSession(ctx);
     const user = session ? await ctx.db.get("users", session.userId) : null;
     if (!session || !user?.email || (purpose === "second" && user.role !== "admin")) return null;
-    if (!(await takeAttempt(ctx, `code:${purpose}:${user._id}`, 5, 60 * MIN))) return null;
+    if (!(await takeAttempt(ctx, `code:${purpose}:${user._id}:${await pool(ctx, user._id, deviceHash)}`, 5, 60 * MIN))) return null;
+    // Wspólny limit: zakładanie kont na cudze adresy nie może wyczerpać puli maili strony.
+    if (purpose === "verify" && !(await takeAttempt(ctx, "code:verify:all", 60, 60 * MIN))) return null;
     await putEmailCode(ctx, user._id, purpose, purpose === "second" ? session._id : "verify", hash);
     return user.email;
   },
 });
 
 export const issueResetCode = internalMutation({
-  args: { email: v.string(), hash: v.string() },
-  handler: async (ctx, { email, hash }): Promise<string | null> => {
+  args: { email: v.string(), hash: v.string(), ref: v.string(), deviceHash: v.optional(v.string()) },
+  handler: async (ctx, { email, hash, ref, deviceHash }): Promise<string | null> => {
     const user = await userByEmail(ctx, email);
-    if (!user?.email || !(await takeAttempt(ctx, `code:reset:${user._id}`, 3, 60 * MIN))) return null;
-    await putEmailCode(ctx, user._id, "reset", "reset", hash);
+    if (!user?.email) return null;
+    const granted = await hasResetGrant(ctx, user._id);
+    const key = `code:reset:${user._id}:${granted ? "grant" : await pool(ctx, user._id, deviceHash)}`;
+    if (!(await takeAttempt(ctx, key, granted ? 10 : 3, 60 * MIN))) return null;
+    await putEmailCode(ctx, user._id, "reset", ref, hash);
     return user.email;
   },
 });
@@ -434,12 +486,16 @@ export const completeEmailVerification = internalMutation({
 
 // --- Reset hasła: kod z maila → bilet → (personel) drugi krok inny niż mail → nowe hasło ---
 
+async function hasResetGrant(ctx: QueryCtx, userId: Id<"users">): Promise<boolean> {
+  const grant = await ctx.db.query("resetGrants").withIndex("by_userId", (q) => q.eq("userId", userId)).first();
+  return !!grant && grant.expiresAt > Date.now();
+}
+
 async function resetInfo(ctx: QueryCtx, user: Doc<"users">) {
   const factors = await factorsOf(ctx, user._id);
-  const grant = await ctx.db.query("resetGrants").withIndex("by_userId", (q) => q.eq("userId", user._id)).first();
   return {
     factors,
-    needsSecond: user.role === "admin" && !(grant && grant.expiresAt > Date.now()),
+    needsSecond: user.role === "admin" && !(await hasResetGrant(ctx, user._id)),
     methods: { passkey: factors.passkeys.length, totp: factors.totp !== null, backup: factors.backupLeft },
   };
 }
@@ -450,10 +506,10 @@ async function validTicket(ctx: QueryCtx, tokenHash: string) {
 }
 
 export const openResetTicket = internalMutation({
-  args: { email: v.string(), codeHash: v.string(), tokenHash: v.string() },
-  handler: async (ctx, { email, codeHash, tokenHash }) => {
+  args: { email: v.string(), ref: v.string(), codeHash: v.string(), tokenHash: v.string() },
+  handler: async (ctx, { email, ref, codeHash, tokenHash }) => {
     const user = await userByEmail(ctx, email);
-    if (!user || !(await consumeEmailCode(ctx, user._id, "reset", "reset", codeHash))) return null;
+    if (!user || !(await consumeEmailCode(ctx, user._id, "reset", ref, codeHash))) return null;
     await ctx.db.insert("resetTickets", { userId: user._id, tokenHash, expiresAt: Date.now() + CODE_MS });
     const { needsSecond, methods } = await resetInfo(ctx, user);
     return { needsSecond, methods };
@@ -471,7 +527,7 @@ export const resetContext = internalQuery({
   },
 });
 
-// Zużywa bilet i dowód, wylogowuje wszędzie. Dopiero po tym akcja zapisuje nowe hasło.
+// Zużywa bilet i dowód. Potem akcja zapisuje nowe hasło i woła finishReset.
 export const completeReset = internalMutation({
   args: { tokenHash: v.string(), proof: v.optional(proofV) },
   handler: async (ctx, { tokenHash, proof }): Promise<boolean> => {
@@ -481,22 +537,27 @@ export const completeReset = internalMutation({
     const { needsSecond } = await resetInfo(ctx, user);
     // Kod z maila nie liczy się drugi raz: skrzynka potwierdziła już pierwszy krok.
     if (needsSecond && (!proof || proof.method === "email" || !(await consumeProof(ctx, user._id, "", proof)))) {
-      await logAudit(ctx, { user, action: "password.reset", result: "denied", details: proof?.method });
+      await logDenied(ctx, user._id, "password.reset", proof?.method);
       return false;
     }
     for await (const r of ctx.db.query("resetTickets").withIndex("by_userId", (q) => q.eq("userId", user._id))) await ctx.db.delete("resetTickets", r._id);
     for await (const r of ctx.db.query("resetGrants").withIndex("by_userId", (q) => q.eq("userId", user._id))) await ctx.db.delete("resetGrants", r._id);
-    await clearAttempts(ctx, `second:${user._id}`);
-    // Odblokowanie logowania po wielu błędnych hasłach.
-    for await (const a of ctx.db.query("authAccounts").withIndex("userIdAndProvider", (q) => q.eq("userId", user._id).eq("provider", "password"))) {
-      const lim = await ctx.db.query("authRateLimits").withIndex("identifier", (q) => q.eq("identifier", a._id)).unique();
-      if (lim) await ctx.db.delete("authRateLimits", lim._id);
-    }
-    await deleteAllSessions(ctx, user._id);
     if (!user.emailVerificationTime) await ctx.db.patch("users", user._id, { emailVerificationTime: Date.now() });
-    if (user.role === "admin") await logAudit(ctx, { user, action: "password.reset", details: proof?.method ?? "zgoda z CLI" });
-    if (user.email) await ctx.scheduler.runAfter(0, internal.securityMails.sendNotice, { to: user.email, kind: "password", what: "" });
     return true;
+  },
+});
+
+// Po zapisaniu nowego hasła: wylogowuje wszędzie (także logowania starym hasłem z ostatniej chwili),
+// zdejmuje blokady i dopiero teraz powiadamia, że hasło zmieniono.
+export const finishReset = internalMutation({
+  args: { userId: v.id("users"), method: v.string() },
+  handler: async (ctx, { userId, method }) => {
+    const user = await ctx.db.get("users", userId);
+    if (!user) return;
+    await deleteAllSessions(ctx, userId);
+    await clearAllLimits(ctx, userId);
+    if (user.role === "admin") await logAudit(ctx, { user, action: "password.reset", details: method });
+    if (user.email) await ctx.scheduler.runAfter(0, internal.securityMails.sendNotice, { to: user.email, kind: "password", what: "" });
   },
 });
 
@@ -548,7 +609,7 @@ export const confirmTotp = internalMutation({
     const row = await ctx.db.query("totpFactors").withIndex("by_userId", (q) => q.eq("userId", user._id)).unique();
     if (!row || row.confirmed) return;
     await ctx.db.patch("totpFactors", row._id, { confirmed: true, lastStep: step });
-    await clearAttempts(ctx, `second:${user._id}`);
+    await clearAttempts(ctx, `second:${user._id}:setup`);
     await noticeFactorChange(ctx, user, "włączono kody z aplikacji");
   },
 });

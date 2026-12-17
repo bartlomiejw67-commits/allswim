@@ -1,3 +1,4 @@
+import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { api } from "../_generated/api";
 import { addStaff, addUser, DEVICE, emailStep, errorOf, login, start, totp } from "./test.helpers";
@@ -144,4 +145,82 @@ describe("czas sesji", () => {
     expect(await ola.as.query(api.security.status, {})).toBeNull();
     expect(await t.run((ctx) => ctx.db.query("staffSessions").collect())).toEqual([]);
   });
+});
+
+test("wygasły wpis sesji nie psuje kolejnego logowania", async () => {
+  freeze();
+  const t = start();
+  const ola = await addStaff(t, "ola@test.example", "owner");
+  vi.setSystemTime(Date.now() + 12 * 3600_000 + 1); // zaplanowane usunięcie się nie wykonało
+  await emailStep(ola.as);
+  expect((await ola.as.query(api.security.status, {}))!.staff!.verified).toBe(true);
+  expect(await t.run((ctx) => ctx.db.query("staffSessions").collect())).toHaveLength(1);
+  await ola.as.mutation(api.security.signOutEverywhere, {});
+});
+
+describe("skan twarzy z prawdziwym podpisem", () => {
+  const b64 = (b: Buffer) => b.toString("base64url");
+  const sha = (b: Buffer | string) => createHash("sha256").update(b).digest();
+  // Programowy „telefon": klucz P-256, podpisuje jak prawdziwe urządzenie.
+  function phone() {
+    const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const jwk = publicKey.export({ format: "jwk" });
+    const id = randomBytes(16);
+    let counter = 0;
+    const data = (flags: number, rpId: string, extra = Buffer.alloc(0)) => {
+      const c = Buffer.alloc(4);
+      c.writeUInt32BE(++counter);
+      return Buffer.concat([sha(rpId), Buffer.from([flags]), c, extra]);
+    };
+    const client = (type: string, challenge: string, origin: string) => Buffer.from(JSON.stringify({ type, challenge, origin }));
+    return {
+      register(challenge: string) {
+        const cose = Buffer.concat([Buffer.from("a5010203262001215820", "hex"), Buffer.from(jwk.x!, "base64url"), Buffer.from("225820", "hex"), Buffer.from(jwk.y!, "base64url")]);
+        const auth = data(0x45, "localhost", Buffer.concat([Buffer.alloc(16), Buffer.from([0, 16]), id, cose]));
+        const attestation = Buffer.concat([Buffer.from("a363666d74646e6f6e656761747453746d74a068617574684461746158", "hex"), Buffer.from([auth.length]), auth]);
+        return { id: b64(id), rawId: b64(id), type: "public-key", clientExtensionResults: {}, response: { clientDataJSON: b64(client("webauthn.create", challenge, "http://localhost:3000")), attestationObject: b64(attestation), transports: ["hybrid"] } };
+      },
+      sign(challenge: string, o: { origin?: string; rpId?: string; flags?: number } = {}) {
+        const auth = data(o.flags ?? 0x05, o.rpId ?? "localhost");
+        const cd = client("webauthn.get", challenge, o.origin ?? "http://localhost:3000");
+        return { id: b64(id), rawId: b64(id), type: "public-key", clientExtensionResults: {}, response: { clientDataJSON: b64(cd), authenticatorData: b64(auth), signature: b64(sign("sha256", Buffer.concat([auth, sha(cd)]), privateKey)) } };
+      },
+    };
+  }
+
+  test("działa przy logowaniu i resecie; odrzuca obcą stronę, brak skanu i powtórkę", async () => {
+    const t = start();
+    const ola = await addStaff(t, "ola@test.example", "owner");
+    await ola.as.action(api.securityNode.verify, { factor: { method: "backup", code: ola.backup[0] }, ...DEVICE });
+    const tel = phone();
+    const reg = await ola.as.action(api.securityNode.passkeyRegisterOptions, {});
+    expect(await ola.as.action(api.securityNode.passkeyRegister, { response: tel.register(reg.challenge), name: "Telefon" })).toEqual({ ok: true });
+
+    const { as } = await login(t, ola.userId);
+    const challenge = async () => (await as.action(api.securityNode.passkeyOptions, {})).challenge;
+    const verify = (response: unknown) => as.action(api.securityNode.verify, { factor: { method: "passkey", response }, ...DEVICE });
+    expect(await verify(tel.sign(await challenge(), { origin: "https://allswim.example" }))).toMatchObject({ ok: false });
+    expect(await verify(tel.sign(await challenge(), { rpId: "allswim.example" }))).toMatchObject({ ok: false });
+    expect(await verify(tel.sign(await challenge(), { flags: 0x01 }))).toMatchObject({ ok: false }); // obecność bez twarzy/palca
+    expect(await verify(phone().sign(await challenge()))).toMatchObject({ ok: false });
+    const good = tel.sign(await challenge());
+    expect(await verify(good)).toEqual({ ok: true });
+    expect(await verify(good)).toMatchObject({ ok: false });
+
+    const q = await t.action(api.securityNode.resetRequest, { email: "ola@test.example" });
+    const r = await t.action(api.securityNode.resetOpen, { email: "ola@test.example", request: q.request, code: q.trialCode! });
+    if (!r.ok) throw new Error(r.error);
+    const finish = (response: unknown) => t.action(api.securityNode.resetFinish, { ticket: r.ticket, password: "nowe-dlugie-haslo", factor: { method: "passkey", response } });
+    expect(await finish(tel.sign(await challenge()))).toMatchObject({ ok: false }); // wyzwanie z logowania nie służy do resetu
+    const opts = await t.action(api.securityNode.resetPasskeyOptions, { ticket: r.ticket });
+    expect(await finish(tel.sign(opts.challenge))).toEqual({ ok: true });
+  });
+});
+
+test("ten sam kod zapasowy użyty równolegle przechodzi dokładnie raz", async () => {
+  const t = start();
+  const ola = await addStaff(t, "ola@test.example", "owner");
+  const sessions = await Promise.all(Array.from({ length: 5 }, () => login(t, ola.userId)));
+  const results = await Promise.all(sessions.map(({ as }) => as.action(api.securityNode.verify, { factor: { method: "backup", code: ola.backup[0] }, ...DEVICE })));
+  expect(results.filter((r) => r.ok)).toHaveLength(1);
 });

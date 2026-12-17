@@ -10,6 +10,8 @@ import Link from "next/link";
 import { Icon } from "@/components/Icons";
 import { Switch, SectionTabs, SaveBar, Fld, Section, Grid2 } from "@/components/admin/Controls";
 import Hint from "@/components/admin/Hint";
+import { useStepUp } from "@/components/security/StepUp";
+import { errText } from "@/components/security/client";
 import { NaborPreview, MODES, DEF, type NaborMode } from "@/components/admin/NaborPreview";
 
 type Form = {
@@ -149,6 +151,7 @@ function WaitlistCard() {
 export default function AdminSettings() {
   const settings = useQuery(api.settings.get);
   const update = useMutation(api.settings.update);
+  const confirmed = useStepUp(); // zmiana numeru konta wymaga potwierdzenia
   const generateUploadUrl = useMutation(api.images.generateUploadUrl);
   const aboutPhotos = useQuery(api.images.list, { category: "about" });
   const addImage = useMutation(api.images.add);
@@ -263,11 +266,11 @@ export default function AdminSettings() {
     if (opening && waitingCount > 0 && !confirm(`Otwierasz zapisy. Osoby z listy oczekujących (${waitingCount}) dostaną teraz maila, że nabór ruszył. Zapisać?`)) return;
     setSaving(true);
     try {
-      await update(form);
+      if ((await confirmed(() => update(form))) === undefined) return;
       setInitial(form);
       setSaved(true);
     } catch (e) {
-      alert((e as { data?: string; message?: string }).data ?? "Nie udało się zapisać.");
+      alert(errText(e, "Nie udało się zapisać."));
     } finally {
       setSaving(false);
     }

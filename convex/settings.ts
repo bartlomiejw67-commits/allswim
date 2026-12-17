@@ -1,6 +1,7 @@
 import { query, mutation } from "./_generated/server";
 import { v } from "convex/values";
-import { requireAdmin } from "./lib";
+import { requireAdmin, requirePaymentsFresh } from "./lib";
+import { logAudit } from "./audit";
 import { enqueueEmail, STAGGER_MS } from "./outbox";
 import { tpl } from "./emails";
 
@@ -131,6 +132,10 @@ export const setCampsPoster = mutation({
   },
 });
 
+// Dane do wpłat widoczne na stronie i w przypomnieniach. Podmiana numeru konta = pieniądze trafiają do kogoś innego,
+// dlatego zmienić je mogą tylko osoby z dostępem do finansów, po świeżym potwierdzeniu.
+const PAYMENT_FIELDS = { paymentAccount: "numer konta", paymentDeadline: "termin", paymentNote: "uwaga" } as const;
+
 // Aktualizacja ustawień (tylko admin). Upsert pojedynczego dokumentu.
 export const update = mutation({
   args: {
@@ -201,6 +206,12 @@ export const update = mutation({
   handler: async (ctx, args) => {
     await requireAdmin(ctx);
     const existing = (await ctx.db.query("siteSettings").take(1))[0];
+    // Formularz wysyła wszystkie pola, więc liczą się tylko rzeczywiście zmienione.
+    const changed = (Object.keys(PAYMENT_FIELDS) as (keyof typeof PAYMENT_FIELDS)[]).filter((k) => args[k] !== undefined && args[k] !== (existing?.[k] ?? ""));
+    if (changed.length) {
+      const user = await requirePaymentsFresh(ctx);
+      await logAudit(ctx, { user, action: "payment.settings", details: changed.map((k) => PAYMENT_FIELDS[k]).join(", ") });
+    }
     // Tryb okienka wyznacza formularz: „Trwa nabór” = otwarty, „Nabór wkrótce” = zamknięty.
     // Przy trybie ukrytym o formularzu decyduje osobny przełącznik (zapisy w trakcie sezonu).
     if (args.recruitmentMode === "open") args.recruitmentOpen = true;

@@ -10,6 +10,13 @@ import { logAudit } from "./audit";
 // Uwaga: @convex-dev/auth nie może być starsze niż 0.0.99 — wcześniejsze wersje pozwalają
 // zgadywać hasło bez limitu (GHSA-8294-qrgq-r2pw) i zmieniać cudze dokumenty (GHSA-579h-4cfp-fh53).
 const normalizeEmail = (email: unknown) => String(email ?? "").trim().toLowerCase();
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// Ten sam skrót urządzenia co w securityNode.ts (tu działa środowisko bez modułów Node).
+async function deviceKey(deviceId: string): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(deviceId.slice(0, 100)));
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 const password = Password({
   profile(params) {
@@ -24,10 +31,15 @@ const options = (password as unknown as { options: { authorize: Authorize } }).o
 const authorize = options.authorize;
 options.authorize = async (params, ctx) => {
   if (params.flow !== "signIn" && params.flow !== "signUp") throw new Error("Nieobsługiwana operacja.");
+  const email = normalizeEmail(params.email);
+  if (params.flow === "signUp" && !EMAIL_RE.test(email)) throw new Error("Nie udało się utworzyć konta.");
+  if (params.flow === "signIn" && typeof params.deviceId === "string") {
+    await ctx.runMutation(internal.security.beforeKnownDeviceLogin, { email, deviceHash: await deviceKey(params.deviceId) });
+  }
   try {
     return await authorize(params, ctx);
   } catch {
-    await ctx.runMutation(internal.security.recordFailedPassword, { email: normalizeEmail(params.email) });
+    await ctx.runMutation(internal.security.recordFailedPassword, { email });
     throw new Error(params.flow === "signIn" ? "Błędny e-mail lub hasło." : "Nie udało się utworzyć konta.");
   }
 };

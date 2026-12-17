@@ -25,6 +25,7 @@ const ACTION: Record<string, string> = {
   "user.role": "Zmiana roli konta",
   "user.remove": "Usunięcie konta",
   "finance.export": "Pobranie danych finansowych",
+  "payment.settings": "Zmiana danych do wpłat na stronie",
   publish: "Publikacja zmian",
   "staff.grant": "Nadanie dostępu do finansów",
   "staff.revoke": "Odebranie dostępu do finansów",

@@ -3,7 +3,7 @@ import { v, ConvexError } from "convex/values";
 import { internal } from "./_generated/api";
 import { getStaffMember, isSecuritySetUp } from "./lib";
 import { logAudit } from "./audit";
-import { deleteAllFactors, deleteAllSessions } from "./security";
+import { clearAllLimits, deleteAllFactors, deleteAllSessions } from "./security";
 
 // Zarządzanie dostępem do finansów — TYLKO z CLI (właściciel projektu Convex).
 // Każde polecenie wymaga powodu i trafia do rejestru, który widzi Ola.
@@ -54,6 +54,7 @@ export const recover = internalMutation({
     const user = await byEmail(ctx, email);
     await deleteAllFactors(ctx, user._id);
     await deleteAllSessions(ctx, user._id);
+    await clearAllLimits(ctx, user._id); // ktoś mógł celowo wyczerpać limity tego konta
     await ctx.db.insert("resetGrants", { userId: user._id, expiresAt: Date.now() + 30 * 60_000 });
     await logAudit(ctx, { action: "staff.recover", target: user.email, details: reason });
     if (user.email) await ctx.scheduler.runAfter(0, internal.securityMails.sendNotice, { to: user.email, kind: "change", what: "awaryjne odzyskiwanie dostępu" });

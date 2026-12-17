@@ -2,7 +2,7 @@ import { query, mutation, internalQuery, internalMutation, internalAction, Mutat
 import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import { Doc, Id } from "./_generated/dataModel";
-import { requireAdmin } from "./lib";
+import { canManageAdmins, requireAdmin } from "./lib";
 import { EmailContent, sendViaResend } from "./emails";
 
 // Skrzynka nadawcza: każdy mail jest najpierw zapisywany (rejestr), potem wysyłany w tle.
@@ -113,12 +113,13 @@ const statusV = v.union(v.literal("queued"), v.literal("sent"), v.literal("faile
 export const list = query({
   args: { status: v.optional(statusV) },
   handler: async (ctx, { status }) => {
-    await requireAdmin(ctx);
+    const me = await requireAdmin(ctx);
+    const payments = await canManageAdmins(ctx, me._id); // przypomnienia o płatności zdradzają, kto zalega
     const rows = status
       ? await ctx.db.query("emailOutbox").withIndex("by_status", (q) => q.eq("status", status)).order("desc").take(300)
       : await ctx.db.query("emailOutbox").order("desc").take(300);
     // Bez treści HTML (duża) — tylko dane do listy.
-    return rows.map((r) => ({
+    return rows.filter((r) => payments || r.kind !== "paymentReminder").map((r) => ({
       _id: r._id,
       _creationTime: r._creationTime,
       to: r.to,
@@ -158,9 +159,10 @@ export const failedCount = query({
 export const retry = mutation({
   args: { id: v.id("emailOutbox") },
   handler: async (ctx, { id }) => {
-    await requireAdmin(ctx);
+    const me = await requireAdmin(ctx);
     const row = await ctx.db.get("emailOutbox", id);
     if (!row || row.status === "sent") return false;
+    if (row.kind === "paymentReminder" && !(await canManageAdmins(ctx, me._id))) return false;
     await ctx.db.patch("emailOutbox", id, { status: "queued", attempts: 0, keySeq: (row.keySeq ?? 0) + 1, lastError: undefined });
     await ctx.scheduler.runAfter(0, internal.outbox.deliver, { id });
     return true;
@@ -171,8 +173,9 @@ export const retry = mutation({
 export const retryAllFailed = mutation({
   args: {},
   handler: async (ctx) => {
-    await requireAdmin(ctx);
-    const failed = await ctx.db.query("emailOutbox").withIndex("by_status", (q) => q.eq("status", "failed")).take(500);
+    const me = await requireAdmin(ctx);
+    const payments = await canManageAdmins(ctx, me._id);
+    const failed = (await ctx.db.query("emailOutbox").withIndex("by_status", (q) => q.eq("status", "failed")).take(500)).filter((r) => payments || r.kind !== "paymentReminder");
     let i = 0;
     for (const row of failed) {
       await ctx.db.patch("emailOutbox", row._id, { status: "queued", attempts: 0, keySeq: (row.keySeq ?? 0) + 1, lastError: undefined });

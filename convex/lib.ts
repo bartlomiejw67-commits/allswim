@@ -109,6 +109,13 @@ export async function requireFinanceFresh(ctx: QueryCtx): Promise<Doc<"users">> 
   return user;
 }
 
+// Eksport i zmiana danych do wpłat (numer konta na stronie): jak requirePayments + świeże potwierdzenie.
+export async function requirePaymentsFresh(ctx: QueryCtx): Promise<Doc<"users">> {
+  const user = await requirePayments(ctx);
+  if (await isSecondStepRequired(ctx, user._id)) assertFresh(await getVerifiedSession(ctx));
+  return user;
+}
+
 // Dotychczasowy moduł płatności. Dopóki nikt nie ma wpisu w staffMembers (przed wdrożeniem),
 // działa jak wcześniej; po pierwszym wpisie obowiązuje requireFinance. NIE używać dla danych banku.
 export async function requirePayments(ctx: QueryCtx): Promise<Doc<"users">> {
