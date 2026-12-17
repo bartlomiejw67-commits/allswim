@@ -1,6 +1,6 @@
 import { query, mutation, internalQuery, internalMutation, QueryCtx } from "./_generated/server";
 import { v, ConvexError } from "convex/values";
-import { requireAdmin } from "./lib";
+import { requirePayments } from "./lib";
 import { enqueueEmail, STAGGER_MS } from "./outbox";
 import { tpl } from "./emails";
 
@@ -96,7 +96,7 @@ async function buildMonth(ctx: QueryCtx, month: string) {
 export const month = query({
   args: { month: v.string() },
   handler: async (ctx, { month }) => {
-    await requireAdmin(ctx);
+    await requirePayments(ctx);
     return await buildMonth(ctx, month);
   },
 });
@@ -104,7 +104,7 @@ export const month = query({
 export const setOverride = mutation({
   args: { month: v.string(), family: v.string(), override: v.union(v.literal("cash"), v.literal("exempt"), v.null()), note: v.optional(v.string()) },
   handler: async (ctx, { month, family, override, note }) => {
-    await requireAdmin(ctx);
+    await requirePayments(ctx);
     const rec = await ctx.db.query("paymentRecords").withIndex("by_month_family", (q) => q.eq("month", month).eq("family", family)).unique();
     if (rec) await ctx.db.patch("paymentRecords", rec._id, { override: override ?? undefined, note: note ?? rec.note });
     else await ctx.db.insert("paymentRecords", { month, family, transfers: [], override: override ?? undefined, note });
@@ -114,7 +114,7 @@ export const setOverride = mutation({
 export const setConfig = mutation({
   args: { base: v.number(), sibling: v.number(), third: v.number() },
   handler: async (ctx, { base, sibling, third }) => {
-    await requireAdmin(ctx);
+    await requirePayments(ctx);
     if ([base, sibling, third].some((n) => !(n >= 0 && n < 100000))) throw new ConvexError("Nieprawidłowa kwota.");
     const s = (await ctx.db.query("siteSettings").take(1))[0];
     if (s) await ctx.db.patch("siteSettings", s._id, { payBase: base, paySibling: sibling, payThird: third });
@@ -127,7 +127,7 @@ export const setConfig = mutation({
 export const sendReminders = mutation({
   args: { month: v.string(), families: v.array(v.string()), allowRepeat: v.optional(v.boolean()) },
   handler: async (ctx, { month, families, allowRepeat }) => {
-    await requireAdmin(ctx);
+    await requirePayments(ctx);
     const data = await buildMonth(ctx, month);
     if (!data.lastImport) throw new ConvexError("Za ten miesiąc nie ma jeszcze rozliczonego wyciągu — przypomnienia zablokowane.");
     const settings = (await ctx.db.query("siteSettings").take(1))[0];

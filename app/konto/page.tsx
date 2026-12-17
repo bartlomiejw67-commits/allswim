@@ -7,6 +7,7 @@ import { useConvexAuth, useQuery, useMutation } from "convex/react";
 import { useAuthActions } from "@convex-dev/auth/react";
 import { api } from "@/convex/_generated/api";
 import { KontoView, KC } from "@/components/KontoView";
+import { VerifyEmail } from "@/components/security/VerifyEmail";
 
 // Konto rodzica: logowanie/uprawnienia i dane; wygląd w components/KontoView.tsx.
 // Rodzic widzi stan OPUBLIKOWANY (status, grupa, godziny).
@@ -16,6 +17,7 @@ export default function Konto() {
   const myEnroll = useQuery(api.enrollments.myEnrollments, isAuthenticated ? {} : "skip");
   const mySchedule = useQuery(api.schedule.mySchedule, isAuthenticated ? {} : "skip");
   const settings = useQuery(api.settings.get);
+  const status = useQuery(api.security.status);
   const { signOut } = useAuthActions();
   const linkMine = useMutation(api.enrollments.linkMine);
   const router = useRouter();
@@ -38,14 +40,14 @@ export default function Konto() {
     return <Center><p style={{ color: KC.grey, margin: 0 }}>Ładowanie…</p></Center>;
   }
 
-  if (!isAuthenticated) {
+  if (!isAuthenticated || !me) {
     return (
       <Center>
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img src="/logo.png" alt="ALL SWIM" style={{ height: 54, marginBottom: 16 }} />
         <h1 className="font-fredoka" style={{ fontSize: 24, color: KC.navyDeep, margin: "0 0 8px" }}>Moje konto</h1>
         <p style={{ color: KC.grey, fontSize: 15, margin: "0 0 22px", lineHeight: 1.55 }}>Zaloguj się, aby zobaczyć status zgłoszenia, grupę i plan zajęć dziecka.</p>
-        <Link href="/login" className="font-fredoka" style={{ display: "block", textDecoration: "none", fontWeight: 600, color: "#fff", background: KC.orange, borderRadius: 14, padding: "13px 24px" }}>Przejdź do logowania</Link>
+        <Link href="/login" onClick={() => { if (isAuthenticated) signOut(); }} className="font-fredoka" style={{ display: "block", textDecoration: "none", fontWeight: 600, color: "#fff", background: KC.orange, borderRadius: 14, padding: "13px 24px" }}>Przejdź do logowania</Link>
         <div style={{ marginTop: 16 }}>
           <Link href="/" style={{ fontSize: 14, color: KC.grey, textDecoration: "none", fontWeight: 600 }}>← Wróć na stronę główną</Link>
         </div>
@@ -61,6 +63,7 @@ export default function Konto() {
       schedule={mySchedule}
       contactPhone={settings?.contactPhone || ""}
       contactEmail={settings?.contactEmail || ""}
+      notice={status && !status.emailVerified && myEnroll ? <VerifyEmail email={status.email} hasChildren={myEnroll.length > 0} onVerified={() => { linkMine({}).catch(() => {}); }} /> : null}
       onSignOut={async () => { await signOut(); router.push("/"); }}
     />
   );

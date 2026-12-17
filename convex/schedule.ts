@@ -1,6 +1,6 @@
 import { query, mutation } from "./_generated/server";
 import { v, ConvexError } from "convex/values";
-import { requireAdmin, requireUser } from "./lib";
+import { requireAdmin, getCurrentUser } from "./lib";
 import { Doc } from "./_generated/dataModel";
 import { QueryCtx } from "./_generated/server";
 
@@ -41,7 +41,8 @@ export const list = query({
 export const mySchedule = query({
   args: {},
   handler: async (ctx) => {
-    const user = await requireUser(ctx);
+    const user = await getCurrentUser(ctx);
+    if (!user) return []; // sesja zakończona na innym urządzeniu
     const mine = await ctx.db
       .query("enrollments")
       .withIndex("by_user", (q) => q.eq("userId", user._id))

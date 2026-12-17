@@ -6,6 +6,8 @@ import { api } from "@/convex/_generated/api";
 import { A, card, input, label, btnPrimary, btnAccent, btnGhost, btnSecondary, pageTitle, pageDesc } from "@/components/admin/ui";
 import { Icon } from "@/components/Icons";
 import Hint from "@/components/admin/Hint";
+import { useStepUp } from "@/components/security/StepUp";
+import { errText } from "@/components/security/client";
 
 // Płatności miesięczne rodzin: status TAK/NIE, data i kwota wpłaty (bez numerów kont),
 // eksport do Excela i przypomnienia z potwierdzeniem.
@@ -40,6 +42,8 @@ export default function Platnosci() {
   const setOverride = useMutation(api.payments.setOverride);
   const sendReminders = useMutation(api.payments.sendReminders);
   const setConfig = useMutation(api.payments.setConfig);
+  const authorizeExport = useMutation(api.security.authorizeExport);
+  const confirmed = useStepUp();
 
   const rows = data?.rows ?? [];
   const remindable = (r: (typeof rows)[number]) => r.inRoster && (r.status === "unpaid" || r.status === "partial");
@@ -66,7 +70,14 @@ export default function Platnosci() {
   function toggle(family: string) { setSel((s) => { const n = new Set(s); if (n.has(family)) n.delete(family); else n.add(family); return n; }); }
   function selectAllUnpaid() { setSel(new Set(rows.filter((r) => remindable(r) && !r.reminderSentAt).map((r) => r.family))); }
 
-  function exportExcel() {
+  async function exportExcel() {
+    // Świeże potwierdzenie + wpis w rejestrze i powiadomienie mailem.
+    try {
+      if (!(await confirmed(() => authorizeExport({ what: `platnosci-${month}.csv` })))) return;
+    } catch (e) {
+      alert(errText(e, "Nie udało się pobrać pliku."));
+      return;
+    }
     const head = ["Dzieci", "E-mail rodzica", "Należne (zł)", "Wpłacono (zł)", "Data przelewu", "Zapłacone", "Przypomnienie wysłane", "Uwagi"];
     const esc = (v: string) => (/[";\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
     const lines = rows.map((r) => [

@@ -2,6 +2,7 @@ import { query, mutation, internalMutation } from "./_generated/server";
 import { v } from "convex/values";
 import { requireAdmin, scheduleSignature, groupPoolName } from "./lib";
 import { enqueueEmail, STAGGER_MS } from "./outbox";
+import { logAudit } from "./audit";
 import { tpl, EmailContent } from "./emails";
 import { Doc } from "./_generated/dataModel";
 import { QueryCtx } from "./_generated/server";
@@ -220,7 +221,7 @@ export const publish = mutation({
     ctx,
     { notifyAssigned, notifyRejected, notifyReserve, notifyScheduleChanged, notifyRemoved, notifyResigned },
   ) => {
-    await requireAdmin(ctx);
+    const admin = await requireAdmin(ctx);
     const all = await ctx.db.query("enrollments").take(2000);
 
     let publishedCount = 0;
@@ -284,6 +285,7 @@ export const publish = mutation({
       });
     }
 
+    await logAudit(ctx, { user: admin, action: "publish", details: `zmian: ${publishedCount}, maili: ${mailsQueued}` });
     return { publishedCount, mailsQueued };
   },
 });

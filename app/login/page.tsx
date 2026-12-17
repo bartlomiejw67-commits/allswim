@@ -36,7 +36,7 @@ export default function LoginPage() {
       const m = err as { data?: string; message?: string };
       setError(
         flow === "signUp"
-          ? "Nie udało się utworzyć konta. Hasło min. 8 znaków, e-mail poprawny."
+          ? "Nie udało się utworzyć konta. Hasło min. 8 znaków, e-mail poprawny. Jeśli masz już konto, zaloguj się."
           : "Błędny e-mail lub hasło.",
       );
       void m;
@@ -102,6 +102,8 @@ export default function LoginPage() {
               </button>
             </div>
           </div>
+
+          {flow === "signIn" && <Link href="/login/haslo" style={{ alignSelf: "flex-end", marginTop: -4, fontSize: 14, color: "#0f5b8f", fontWeight: 700 }}>Nie pamiętam hasła</Link>}
 
           {error && <div style={{ fontSize: 14, fontWeight: 500, color: "#b4232a", background: "#fdeeee", border: "1px solid #f6d3d3", borderRadius: 12, padding: "10px 12px" }}>{error}</div>}
 

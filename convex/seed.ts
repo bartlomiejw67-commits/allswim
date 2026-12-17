@@ -1,4 +1,4 @@
-import { mutation } from "./_generated/server";
+import { internalMutation } from "./_generated/server";
 import { Id } from "./_generated/dataModel";
 
 // Dane startowe = treści z makiety (edytowalne później w panelu).
@@ -12,7 +12,7 @@ function addMinutes(hhmm: string, mins: number): string {
   return `${String(nh).padStart(2, "0")}:${String(nm).padStart(2, "0")}`;
 }
 
-export const run = mutation({
+export const run = internalMutation({
   args: {},
   handler: async (ctx) => {
     const existing = await ctx.db.query("pools").take(1);

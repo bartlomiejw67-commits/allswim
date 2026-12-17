@@ -166,12 +166,13 @@ export const myEnrollments = query({
 });
 
 // Powiązanie zgłoszeń (wysłanych bez konta) z kontem o tym samym e-mailu.
-// Wołane po zalogowaniu/rejestracji. Tylko spina userId — bez osobnej tabeli przydziałów.
+// Wołane po zalogowaniu i po potwierdzeniu adresu e-mail. Tylko spina userId — bez osobnej tabeli przydziałów.
 export const linkMine = mutation({
   args: {},
   handler: async (ctx) => {
     const user = await getCurrentUser(ctx);
-    if (!user || !user.email) return 0;
+    // Bez potwierdzonego adresu ktoś obcy mógłby założyć konto na e-mail rodzica i zobaczyć dane dziecka.
+    if (!user || !user.email || !user.emailVerificationTime) return 0;
     const email = user.email.trim().toLowerCase();
     // Zawsze porównujemy bez względu na wielkość liter i spacje — rodzic mógł wpisać
     // e-mail inaczej przy każdym dziecku (np. „Kowalska@…" przy drugim zgłoszeniu).

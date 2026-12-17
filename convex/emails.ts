@@ -42,7 +42,7 @@ function toText(html: string): string {
     .trim();
 }
 
-function build(subject: string, title: string, body: string): EmailContent {
+export function build(subject: string, title: string, body: string): EmailContent {
   const html = layout(title, body);
   return { subject, html, text: toText(html) };
 }

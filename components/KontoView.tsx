@@ -50,13 +50,14 @@ export type KontoSession = {
 
 const toMin = (t: string) => { const [h, m] = t.split(":").map(Number); return (h || 0) * 60 + (m || 0); };
 
-export function KontoView({ email, firstName, enrollments, schedule: rawSchedule, contactPhone, contactEmail, onSignOut }: {
+export function KontoView({ email, firstName, enrollments, schedule: rawSchedule, contactPhone, contactEmail, notice, onSignOut }: {
   email: string;
   firstName?: string;
   enrollments: KontoEnrollment[] | undefined;
   schedule: KontoSession[] | undefined;
   contactPhone: string;
   contactEmail: string;
+  notice?: React.ReactNode; // np. prośba o potwierdzenie adresu e-mail
   onSignOut: () => void;
 }) {
   // Dzień i godzina liczone w przeglądarce (do „najbliższych zajęć" i wyróżnienia dziś).
@@ -108,6 +109,8 @@ export function KontoView({ email, firstName, enrollments, schedule: rawSchedule
             </div>
           </div>
         </section>
+
+        {notice}
 
         {/* Dzieci */}
         <h2 className="font-fredoka" style={{ fontSize: 21, color: C.navyDeep, margin: "30px 0 12px" }}>Twoje dzieci</h2>

@@ -14,6 +14,14 @@ const enrollmentStatus = v.union(
   v.literal("resigned"), // rezygnacja z zajęć (historia zostaje)
 );
 
+// Drugi krok logowania do panelu.
+export const secondStepMethod = v.union(
+  v.literal("passkey"),
+  v.literal("totp"),
+  v.literal("email"),
+  v.literal("backup"),
+);
+
 export default defineSchema({
   // --- Tabele wymagane przez Convex Auth (rozszerzony users) ---
   ...authTables,
@@ -151,6 +159,98 @@ export default defineSchema({
   })
     .index("by_status", ["status"])
     .index("by_enrollment", ["enrollmentId"]),
+
+  // --- Bezpieczeństwo panelu (szczegóły: docs/zabezpieczenia.md) ---
+  // Osoby z dostępem do finansów (Ola i operator). Wpisy dodaje się tylko z CLI (staff:grant),
+  // więc kolejny administrator nie dostanie finansów przez panel.
+  staffMembers: defineTable({
+    userId: v.id("users"),
+    role: v.union(v.literal("owner"), v.literal("operator")),
+  }).index("by_userId", ["userId"]),
+
+  // Sesja panelu potwierdzona drugim krokiem. Brak wpisu = samo hasło = brak dostępu.
+  staffSessions: defineTable({
+    sessionId: v.id("authSessions"),
+    userId: v.id("users"),
+    method: secondStepMethod, // ostatnio użyty sposób
+    strong: v.boolean(), // false = kod z maila (nie pozwala zmieniać zabezpieczeń)
+    fresh: v.boolean(), // świeże potwierdzenie; gaszone zaplanowaną funkcją
+    freshUntil: v.number(),
+    expiresAt: v.number(),
+    device: v.string(),
+  })
+    .index("by_sessionId", ["sessionId"])
+    .index("by_userId", ["userId"]),
+
+  passkeys: defineTable({
+    userId: v.id("users"),
+    credentialId: v.string(), // base64url
+    publicKey: v.string(), // base64url (klucz publiczny; skan twarzy nie opuszcza telefonu)
+    counter: v.number(),
+    transports: v.array(v.string()),
+    name: v.string(),
+    lastUsedAt: v.optional(v.number()),
+  })
+    .index("by_userId", ["userId"])
+    .index("by_credentialId", ["credentialId"]),
+
+  // Jednorazowe wyzwania WebAuthn. ref = id sesji albo skrót biletu resetu hasła.
+  webauthnChallenges: defineTable({
+    kind: v.union(v.literal("register"), v.literal("login"), v.literal("reset")),
+    ref: v.string(),
+    challenge: v.string(),
+    expiresAt: v.number(),
+  }).index("by_kind_and_ref", ["kind", "ref"]),
+
+  totpFactors: defineTable({
+    userId: v.id("users"),
+    secret: v.string(), // zaszyfrowany (AES-256-GCM, klucz z SECURITY_SECRET)
+    confirmed: v.boolean(),
+    lastStep: v.number(), // ostatnio użyty krok czasu — ten sam kod nie zadziała dwa razy
+  }).index("by_userId", ["userId"]),
+
+  backupCodes: defineTable({
+    userId: v.id("users"),
+    hash: v.string(),
+    pending: v.optional(v.boolean()), // pokazane, ale jeszcze niepotwierdzone jako zapisane — nie działają
+    usedAt: v.optional(v.number()),
+  }).index("by_userId", ["userId"]),
+
+  // Kody z maila (tylko skrót). ref = id sesji, a przy resecie hasła "reset".
+  emailCodes: defineTable({
+    userId: v.id("users"),
+    purpose: v.union(v.literal("second"), v.literal("verify"), v.literal("reset")),
+    ref: v.string(),
+    hash: v.string(),
+    attempts: v.number(),
+    expiresAt: v.number(),
+  }).index("by_userId_and_purpose", ["userId", "purpose"]),
+
+  resetTickets: defineTable({
+    userId: v.id("users"),
+    tokenHash: v.string(),
+    expiresAt: v.number(),
+  })
+    .index("by_tokenHash", ["tokenHash"])
+    .index("by_userId", ["userId"]),
+
+  // Jednorazowa zgoda z CLI na reset hasła bez drugiego kroku (utrata wszystkich urządzeń i kodów).
+  resetGrants: defineTable({ userId: v.id("users"), expiresAt: v.number() }).index("by_userId", ["userId"]),
+
+  securityLimits: defineTable({ key: v.string(), count: v.number(), resetAt: v.number() }).index("by_key", ["key"]),
+
+  knownDevices: defineTable({ userId: v.id("users"), deviceHash: v.string() })
+    .index("by_userId_and_deviceHash", ["userId", "deviceHash"]),
+
+  // Rejestr operacji: tylko dopisywanie. Bez kodów, haseł i treści przelewów.
+  auditLog: defineTable({
+    actorId: v.optional(v.id("users")),
+    actor: v.string(), // e-mail albo "CLI"
+    action: v.string(), // np. "login.second"
+    result: v.union(v.literal("ok"), v.literal("denied")),
+    target: v.optional(v.string()),
+    details: v.optional(v.string()),
+  }),
 
   // --- Cennik (edytowalna tabela) ---
   prices: defineTable({

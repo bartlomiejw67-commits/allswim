@@ -113,4 +113,5 @@ export const ADMIN_NAV: { href: string; label: string; icon: IconName; group: st
   { href: "/admin/instruktorzy", label: "Instruktorzy", icon: "whistle", group: "Treści strony" },
   { href: "/admin/regulamin", label: "Dokumenty", icon: "fileText", group: "Treści strony" },
   { href: "/admin/uzytkownicy", label: "Użytkownicy", icon: "users", group: "Konta" },
+  { href: "/admin/bezpieczenstwo", label: "Bezpieczeństwo", icon: "shield", group: "Konta" },
 ];
